@@ -1,0 +1,316 @@
+/* cantrip
+// Top vs. bottom equalizer comparing old linear/3-band MilkDrop-style audio against
+// Cantrip's 10-level log-frequency mipmapped spectrum, 3 decay speeds, and f.rms silence gating.
+{
+  "file_format_version": 1,
+  "render_scale": 1.0,
+  "run_at_30_hz": false,
+  "license": "CC0",
+  "rating": 0,
+  "assets": []
+}
+*/
+
+const kBarCount = 48.0;       // vertical EQ bars per panel
+const kBloomGain = 0.35;      // linear HDR glow intensity on the bars
+const kGateThresh = 0.001;    // f.rms silence gate threshold
+
+let eqPass;
+let compPass;
+let bloom;
+let titleText;
+let axisText;
+let gateEnv = 0.0;
+
+function init() {
+  u.gate = 0.0;
+
+  eqPass = api.pass({
+    name: 'eq_compare',
+    shader: wgsl`
+      const kBars: f32 = ${kBarCount};
+
+      // Smooth musical spectrum palette (cyan -> emerald -> gold -> magenta -> violet)
+      fn eq_palette(t: f32) -> vec3f {
+        let a = vec3f(0.45, 0.45, 0.50);
+        let b = vec3f(0.45, 0.45, 0.45);
+        let c = vec3f(0.85, 0.90, 0.80);
+        let d = vec3f(0.55, 0.15, 0.35);
+        return max(a + b * cos(6.2831853 * (c * t + d)), vec3f(0.05));
+      }
+
+      // Convert frequency in Hz (30..12000) to Cantrip log-spectrum UV.x (0..1)
+      fn hz_to_log_x(hz: f32) -> f32 {
+        let clamped = clamp(hz, 30.0, 12000.0);
+        let log_t = log(clamped / 30.0) / log(400.0);
+        return (0.5 + 511.0 * log_t) / 512.0;
+      }
+
+      // Simulate an old linear-spaced FFT bin by sampling its Hz slice inside Cantrip's spectrum
+      fn sample_linear_bin(lin_x: f32, half_step: f32) -> f32 {
+        let hz0 = mix(30.0, 12000.0, clamp(lin_x - half_step, 0.0, 1.0));
+        let hz1 = mix(30.0, 12000.0, clamp(lin_x, 0.0, 1.0));
+        let hz2 = mix(30.0, 12000.0, clamp(lin_x + half_step, 0.0, 1.0));
+        let s0 = textureSampleLevel(spectrum, linear_clamp, vec2f(hz_to_log_x(hz0), 0.5), 1.0).r;
+        let s1 = textureSampleLevel(spectrum, linear_clamp, vec2f(hz_to_log_x(hz1), 0.5), 1.0).r;
+        let s2 = textureSampleLevel(spectrum, linear_clamp, vec2f(hz_to_log_x(hz2), 0.5), 1.0).r;
+        return (s0 + s1 + s2) / 3.0;
+      }
+
+      fn tiny_hash(n: f32) -> f32 {
+        return fract(sin(n * 127.1 + 311.7) * 43758.5453);
+      }
+
+      @fragment fn main(input: CantripVertex) -> @location(0) vec4f {
+        let uv = input.uv;
+
+        // Dark studio backdrop
+        var col = mix(vec3f(0.015, 0.018, 0.028), vec3f(0.006, 0.008, 0.014), uv.y);
+
+        // Horizontal divider between Top (MilkDrop) and Bottom (Cantrip)
+        let div_line = smoothstep(0.003, 0.0, abs(uv.y - 0.515));
+        col += vec3f(0.10, 0.14, 0.22) * div_line;
+
+        // =====================================================================
+        // TOP PANEL: OLD MILKDROP (.milk) — 3 Coarse Bands + Linear FFT
+        // =====================================================================
+        let top_y0 = 0.09;
+        let top_y1 = 0.455;
+        if (uv.y >= top_y0 && uv.y <= top_y1) {
+          let local_y = 1.0 - (uv.y - top_y0) / (top_y1 - top_y0);
+          let h_grid = smoothstep(0.012, 0.0, abs(fract(local_y * 4.0) - 0.5)) * 0.03;
+
+          // --- Top-Left: 3 Coarse Bands (bass, mid, treb) with NO silence gate ---
+          let b3_x0 = 0.04;
+          let b3_x1 = 0.175;
+          if (uv.x >= b3_x0 && uv.x <= b3_x1) {
+            col += vec3f(0.015, 0.018, 0.022) + vec3f(h_grid);
+            let bx = (uv.x - b3_x0) / (b3_x1 - b3_x0);
+            let idx = floor(bx * 3.0);
+            let cell_x = fract(bx * 3.0);
+
+            var raw_val = f.bass;
+            if (idx > 0.5 && idx < 1.5) { raw_val = f.mid; }
+            if (idx >= 1.5) { raw_val = f.treb; }
+
+            // Un-gated: notice these stay hovering at 1.0 even when audio is paused!
+            let bar_h = clamp(raw_val * 0.45, 0.0, 0.98);
+            let seg_y = floor(local_y * 16.0) / 16.0;
+            let seg_gap = step(0.18, fract(local_y * 16.0));
+            let in_bar = step(0.14, cell_x) * step(cell_x, 0.86) * step(seg_y, bar_h) * seg_gap;
+
+            let led_col = mix(
+              mix(vec3f(0.12, 0.55, 0.20), vec3f(0.75, 0.65, 0.10), smoothstep(0.35, 0.70, local_y)),
+              vec3f(0.85, 0.15, 0.10),
+              smoothstep(0.70, 0.92, local_y)
+            );
+            col = mix(col, led_col * 0.85, in_bar);
+          }
+
+          // --- Top-Right: Linear FFT (Bass squished into the leftmost ~2% of bars) ---
+          let lin_x0 = 0.205;
+          let lin_x1 = 0.96;
+          if (uv.x >= lin_x0 && uv.x <= lin_x1) {
+            let lx = (uv.x - lin_x0) / (lin_x1 - lin_x0);
+            col += vec3f(0.015, 0.018, 0.022) + vec3f(h_grid);
+
+            // Red tint highlighting the cramped 30..250 Hz bass zone on the far left
+            let bass_zone_end = (250.0 - 30.0) / (12000.0 - 30.0);
+            if (lx <= bass_zone_end * 2.2) {
+              col += vec3f(0.09, 0.02, 0.02);
+            }
+
+            let bar_id = floor(lx * kBars);
+            let cell_x = fract(lx * kBars);
+            let bin_center = (bar_id + 0.5) / kBars;
+            let half_step = 0.5 / kBars;
+
+            // Fast-only linear sample + subtle un-gated floor jitter when silent
+            let raw_amp = sample_linear_bin(bin_center, half_step);
+            let un_gated_jitter = (1.0 - u.gate) * (0.02 + 0.035 * tiny_hash(bar_id + floor(f.time * 18.0)));
+            let bar_h = clamp(pow(raw_amp, 0.72) * 0.85 + un_gated_jitter, 0.0, 0.98);
+
+            // Chunky retro LED segments
+            let segs = 20.0;
+            let seg_y = floor(local_y * segs) / segs;
+            let seg_gap = step(0.20, fract(local_y * segs));
+            let in_bar = step(0.14, cell_x) * step(cell_x, 0.86) * step(seg_y, bar_h) * seg_gap;
+
+            let led_col = mix(
+              mix(vec3f(0.12, 0.55, 0.20), vec3f(0.75, 0.65, 0.10), smoothstep(0.40, 0.72, local_y)),
+              vec3f(0.85, 0.15, 0.10),
+              smoothstep(0.72, 0.92, local_y)
+            );
+            col = mix(col, led_col * 0.85, in_bar);
+          }
+        }
+
+        // =====================================================================
+        // BOTTOM PANEL: MODERN CANTRIP (.trip) — Log Spectrum + 3 Decay Speeds
+        // =====================================================================
+        let bot_y0 = 0.585;
+        let bot_y1 = 0.925;
+        if (uv.y >= bot_y0 && uv.y <= bot_y1 && uv.x >= 0.04 && uv.x <= 0.96) {
+          let lx = (uv.x - 0.04) / 0.92;
+          let local_y = 1.0 - (uv.y - bot_y0) / (bot_y1 - bot_y0);
+
+          let h_grid = smoothstep(0.010, 0.0, abs(fract(local_y * 4.0) - 0.5)) * 0.025;
+          col += vec3f(0.012, 0.016, 0.030) + vec3f(h_grid);
+
+          // 1) Mip Level 6 Macro-Energy Ribbon (8-band smooth wave behind the bars)
+          let macro_sample = textureSampleLevel(spectrum, linear_clamp, vec2f(lx, 0.5), 6.0).g;
+          let macro_h = clamp(pow(macro_sample, 0.72) * 0.82 * u.gate, 0.0, 0.95);
+          let ribbon_glow = exp(-abs(local_y - macro_h) * 26.0) * 0.45 * u.gate;
+          let ribbon_fill = smoothstep(macro_h + 0.01, macro_h - 0.04, local_y) * 0.06 * u.gate;
+          col += eq_palette(lx) * (ribbon_glow + ribbon_fill);
+
+          // 2) Log-frequency 48 bars sampled at Mip Level 3 (automatic band averaging)
+          let bar_id = floor(lx * kBars);
+          let cell_x = fract(lx * kBars);
+          let bin_u = (bar_id + 0.5) / kBars;
+
+          // All 3 decay speeds in one texture fetch:
+          // .r = fast (38ms/115ms), .g = slow (76ms/227ms), .b = slowest (2.9s/8.7s)
+          let spec = textureSampleLevel(spectrum, linear_clamp, vec2f(bin_u, 0.5), 3.0).rgb;
+
+          let h_fast    = clamp(pow(spec.r, 0.72) * 0.90 * u.gate, 0.0, 0.98);
+          let h_slow    = clamp(pow(spec.g, 0.72) * 0.90 * u.gate, 0.0, 0.98);
+          let h_slowest = clamp(pow(spec.b, 0.72) * 0.90 * u.gate, 0.0, 0.98);
+
+          let bar_col = eq_palette(bin_u);
+          let x_edge = smoothstep(0.08, 0.14, cell_x) * smoothstep(0.92, 0.86, cell_x);
+
+          // Layer A: Slowest decay (.b) — ambient rolling energy aura behind the bar
+          let slowest_mask = x_edge * smoothstep(h_slowest + 0.01, h_slowest - 0.01, local_y);
+          col += bar_col * 0.22 * slowest_mask;
+
+          // Layer B: Slow decay (.g) — smooth HDR main bar body
+          let slow_mask = x_edge * smoothstep(h_slow + 0.006, h_slow - 0.006, local_y);
+          let grad = 0.45 + 0.85 * (local_y / max(h_slow, 0.05));
+          col = mix(col, bar_col * grad * 1.15, slow_mask * 0.92);
+
+          // Layer C: Fast decay (.r) — bright HDR transient peak cap
+          let cap_y = max(h_fast, h_slow);
+          let cap_mask = x_edge * smoothstep(0.016, 0.003, abs(local_y - cap_y)) * step(0.01, cap_y);
+          col += (bar_col + vec3f(0.85)) * 1.65 * cap_mask;
+        }
+
+        // Panel borders
+        let top_border = (smoothstep(0.0025, 0.0, abs(uv.y - top_y0)) + smoothstep(0.0025, 0.0, abs(uv.y - top_y1))) * step(0.04, uv.x) * step(uv.x, 0.96);
+        let bot_border = (smoothstep(0.0025, 0.0, abs(uv.y - bot_y0)) + smoothstep(0.0025, 0.0, abs(uv.y - bot_y1))) * step(0.04, uv.x) * step(uv.x, 0.96);
+        col += vec3f(0.14, 0.16, 0.22) * clamp(top_border + bot_border, 0.0, 1.0);
+
+        return vec4f(col, 1.0);
+      }
+    `,
+  });
+
+  // Multi-level HDR bloom sourced from warp (so text drawn to display stays razor-sharp)
+  bloom = api.blur({
+    wgsl_function_prefix: 'glow',
+    source_image: 'warp',
+    source_channels: 'rgb',
+    levels: 3,
+    precision: 'f16',
+  });
+
+  compPass = api.pass({
+    name: 'display_comp',
+    shader: wgsl`
+      texture display;
+      const kGain: f32 = ${kBloomGain};
+
+      @fragment fn main(input: CantripVertex) -> @location(0) vec4f {
+        let base = textureSample(display, linear_clamp, input.uv).rgb;
+        let bloom_rgb = (glow1(input.uv) * 0.55 + glow2(input.uv) * 0.35 + glow3(input.uv) * 0.25) * kGain;
+        let hdr = base + bloom_rgb;
+        // Soft HDR rolloff so bright peaks keep rich color instead of clipping white
+        let mapped = hdr / (vec3f(1.0) + hdr * 0.18);
+        return vec4f(mapped, 1.0);
+      }
+    `,
+  });
+
+  titleText = api.text({
+    size: 0.025,
+    style: 'font-family: system-ui, -apple-system, sans-serif; font-weight: 700; letter-spacing: 0.03em;',
+  });
+
+  axisText = api.text({
+    size: 0.018,
+    style: 'font-family: system-ui, -apple-system, sans-serif; font-weight: 500;',
+  });
+}
+
+function display_prep(disp, f) {
+  bloom.run();
+}
+
+function frame(f) {
+  // Smooth f.rms silence gate (fast open, smooth close)
+  const targetGate = f.rms > kGateThresh ? 1.0 : 0.0;
+  const rate = targetGate > gateEnv ? 18.0 : 5.0;
+  gateEnv += (targetGate - gateEnv) * (1.0 - Math.exp(-rate * f.dt));
+  u.gate = gateEnv;
+
+  // Stage 2: Render both equalizers into warp
+  api.warp(eqPass);
+
+  // Convert UV (0..1, top-down) to Cantrip XY (screen square coords)
+  const maxDim = Math.max(f.width, f.height);
+  const ex = f.width / maxDim;
+  const ey = f.height / maxDim;
+  const uvToXY = (ux, uy) => [(ux - 0.5) * 2.0 * ex, (0.5 - uy) * 2.0 * ey];
+
+  // Stage 4: Draw crisp labels onto display (not blurred by warp bloom)
+  titleText.draw(
+    'display',
+    '<span style="color:#d8dde8">OLD MILKDROP (.milk)</span>  <span style="color:#9aa3b2;font-size:82%">3 Coarse Bands (Un-gated) + Linear FFT (Bass Squished on Far Left)</span>',
+    { ss_pos: uvToXY(0.04, 0.055), anchor: 'center-left' }
+  );
+
+  axisText.draw('display', '<span style="color:#8f9aa8">bass</span>', { ss_pos: uvToXY(0.062, 0.478), anchor: 'center' });
+  axisText.draw('display', '<span style="color:#8f9aa8">mid</span>',  { ss_pos: uvToXY(0.107, 0.478), anchor: 'center' });
+  axisText.draw('display', '<span style="color:#8f9aa8">treb</span>', { ss_pos: uvToXY(0.152, 0.478), anchor: 'center' });
+
+  const linTicks = [
+    [0.00, '<span style="color:#ff7b7b">30-250Hz</span>'],
+    [0.25, '<span style="color:#8f9aa8">3 kHz</span>'],
+    [0.50, '<span style="color:#8f9aa8">6 kHz</span>'],
+    [0.75, '<span style="color:#8f9aa8">9 kHz</span>'],
+    [1.00, '<span style="color:#8f9aa8">12 kHz</span>'],
+  ];
+  for (const [t, label] of linTicks) {
+    axisText.draw('display', label, { ss_pos: uvToXY(0.205 + t * 0.755, 0.478), anchor: 'center' });
+  }
+
+  titleText.draw(
+    'display',
+    '<span style="color:#7ce6da">MODERN CANTRIP (.trip)</span>  <span style="color:#9fb6c8;font-size:82%">Log Spectrum • 3 Decay Speeds (Cap=Fast, Bar=Slow, Aura=Slowest) • Mip6 Ribbon • f.rms Gate</span>',
+    { ss_pos: uvToXY(0.04, 0.552), anchor: 'center-left' }
+  );
+
+  const logTicks = [
+    [30,    '30Hz'],
+    [60,    '60Hz Kick'],
+    [120,   '120Hz Bass'],
+    [250,   '250Hz'],
+    [500,   '500Hz'],
+    [1000,  '1kHz Vocals'],
+    [2000,  '2kHz'],
+    [4000,  '4kHz'],
+    [8000,  '8kHz'],
+    [12000, '12kHz'],
+  ];
+  for (const [hz, label] of logTicks) {
+    const t = Math.log(hz / 30.0) / Math.log(400.0);
+    axisText.draw('display', `<span style="color:#8fb8cc">${label}</span>`, {
+      ss_pos: uvToXY(0.04 + t * 0.92, 0.952),
+      anchor: 'center',
+    });
+  }
+
+  // Stages 5 & 6: Run HDR bloom on warp, then composite onto screen
+  api.display_prep();
+  api.display(compPass);
+}

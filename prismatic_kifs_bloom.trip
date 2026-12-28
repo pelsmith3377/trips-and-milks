@@ -1,0 +1,165 @@
+/* cantrip
+// Prismatic KIFS Bloom — Kaleidoscopic 2D fractal filaments pulsing inside a
+// swirling chromatic feedback tunnel with audio-reactive HDR highlights.
+{
+  "file_format_version": 1,
+  "license": "CC0",
+  "rating": 0,
+  "assets": []
+}
+*/
+
+const kBaseZoom = 0.985;      // < 1.0 zooms outward; closer to 1.0 gives longer trails.
+const kBassZoom = 0.022;      // Extra outward push on bass kicks (0.0 to 0.05).
+const kSpinSpeed = 0.14;      // Base swirl speed in radians/sec.
+const kTrailDecay = 0.88;    // Feedback persistence per 60fps frame (0.85 to 0.98).
+const kColorSpeed = 0.12;     // Rainbow palette cycle speed.
+const kFractalInject = 0.22;  // Brightness of the fractal core (raise > 0.8 for HDR pop).
+
+const warp_shader = `
+const kChromaSplit = 0.006;   // Prismatic RGB trail separation (0.0 to 0.02).
+const kSymmetry = 6.0;        // Kaleidoscope petal count (try 5.0, 6.0, or 8.0).
+const kIterations = 5;        // Fractal folding depth (4 to 7).
+const kInject = ${kFractalInject};
+
+texture warp;
+
+fn rot2d(v: vec2f, a: f32) -> vec2f {
+  let c = cos(a);
+  let s = sin(a);
+  return vec2f(v.x * c - v.y * s, v.x * s + v.y * c);
+}
+
+fn rainbow(t: f32) -> vec3f {
+  return 0.52 + 0.48 * cos(6.2831853 * (t + vec3f(0.00, 0.33, 0.67)));
+}
+
+@fragment
+fn main(@location(0) uv: vec2f) -> @location(0) vec4f {
+  let centered = uv - vec2f(0.5, 0.5);
+  var aspect_p = vec2f(centered.x * u.aspect, centered.y);
+
+  let radius = length(aspect_p);
+  let twist = u.rot * (1.0 + 1.4 * radius);
+  let warped_p = rot2d(aspect_p, twist) * u.zoom;
+  let base_uv = vec2f(warped_p.x / u.aspect, warped_p.y) + vec2f(0.5, 0.5);
+
+  let radial_dir = centered * kChromaSplit * (0.6 + 0.4 * u.bass_energy);
+  let r_prev = textureSample(warp, linear_clamp, base_uv + radial_dir).r;
+  let g_prev = textureSample(warp, linear_clamp, base_uv).g;
+  let b_prev = textureSample(warp, linear_clamp, base_uv - radial_dir).b;
+  let trail = vec3f(r_prev, g_prev, b_prev) * u.decay;
+
+  var angle = atan2(aspect_p.y, aspect_p.x) + u.fold_t * 0.25;
+  let sector = 6.2831853 / kSymmetry;
+  angle = abs(((angle % sector) + sector) % sector - sector * 0.5);
+  var p = vec2f(cos(angle), sin(angle)) * radius * (2.2 - 0.15 * u.bass_energy);
+
+  var min_trap = 10.0;
+  var glow_sum = 0.0;
+  let offset = vec2f(
+    0.58 + 0.14 * sin(u.fold_t * 0.7),
+    0.42 + 0.14 * cos(u.fold_t * 0.9)
+  );
+
+  for (var i = 0; i < kIterations; i = i + 1) {
+    p = abs(p) / max(0.18, dot(p, p)) - offset;
+    p = rot2d(p, 0.35 + 0.2 * sin(u.fold_t * 0.4));
+    let d = abs(length(p) - 0.45);
+    min_trap = min(min_trap, d);
+    glow_sum += exp(-d * (14.0 - 2.0 * u.treb_energy));
+  }
+
+  let center_mask = exp(-radius * radius * 3.8);
+  let filament = (glow_sum * 0.18 + exp(-min_trap * 24.0) * 0.65) * center_mask;
+  let audio_boost = 0.65 + 0.45 * u.bass_energy + 0.35 * u.treb_energy;
+
+  let col = rainbow(u.hue + min_trap * 1.4 + radius * 0.6);
+  let fresh = col * filament * kInject * audio_boost;
+
+  return vec4f(trail + fresh, 1.0);
+}
+`;
+
+const display_shader = `
+const kBloomMix = 0.35;       // Soft halo strength around bright filaments (0.0 to 0.8).
+const kBloomRadius = 0.0045;  // Halo spread in UV space.
+const kExposure = 0.85;       // Overall brightness; > 1.0 pushes HDR highlights.
+const kSaturation = 1.18;     // Color richness (1.0 = neutral).
+
+texture display;
+
+@fragment
+fn main(@location(0) uv: vec2f) -> @location(0) vec4f {
+  let center = textureSample(display, linear_clamp, uv).rgb;
+
+  let o = vec2f(kBloomRadius / u.aspect, kBloomRadius);
+  let b1 = textureSample(display, linear_clamp, uv + vec2f( o.x,  o.y)).rgb;
+  let b2 = textureSample(display, linear_clamp, uv + vec2f(-o.x,  o.y)).rgb;
+  let b3 = textureSample(display, linear_clamp, uv + vec2f( o.x, -o.y)).rgb;
+  let b4 = textureSample(display, linear_clamp, uv + vec2f(-o.x, -o.y)).rgb;
+  let halo = (b1 + b2 + b3 + b4) * 0.25;
+
+  var color = (center + halo * kBloomMix) * kExposure;
+
+  let luma = dot(color, vec3f(0.2126, 0.7152, 0.0722));
+  color = mix(vec3f(luma), color, kSaturation);
+
+  let d = length(uv - vec2f(0.5, 0.5));
+  color *= 1.0 - 0.35 * d * d;
+
+  return vec4f(max(color, vec3f(0.0)), 1.0);
+}
+`;
+
+let warp_pass;
+let display_pass;
+let spin_angle = 0;
+let color_phase = 0;
+let fold_phase = 0;
+
+function init() {
+  u.aspect = api.width / Math.max(1, api.height);
+  u.zoom = kBaseZoom;
+  u.rot = 0.0;
+  u.decay = kTrailDecay;
+  u.hue = 0.0;
+  u.fold_t = 0.0;
+  u.bass_energy = 0.0;
+  u.mid_energy = 0.0;
+  u.treb_energy = 0.0;
+
+  warp_pass = api.pass({
+    name: 'kifs_warp',
+    shader: warp_shader,
+  });
+
+  display_pass = api.pass({
+    name: 'prismatic_display',
+    shader: display_shader,
+  });
+}
+
+function frame(f) {
+  const dt = Math.min(0.05, Math.max(0.001, f.dt));
+  const bass = Math.max(0, f.bass - 0.85);
+  const mid = Math.max(0, f.mid - 0.85);
+  const treb = Math.max(0, f.treb - 0.85);
+
+  spin_angle += dt * (kSpinSpeed + mid * 0.45);
+  color_phase += dt * (kColorSpeed + treb * 0.25);
+  fold_phase += dt * (0.28 + bass * 0.55);
+
+  u.aspect = f.width / Math.max(1, f.height);
+  u.zoom = kBaseZoom - Math.min(0.045, bass * kBassZoom);
+  u.rot = (0.012 + mid * 0.018) * Math.sin(spin_angle * 0.7);
+  u.decay = Math.pow(kTrailDecay, dt * 60.0);
+  u.hue = color_phase;
+  u.fold_t = fold_phase;
+  u.bass_energy = Math.min(2.5, f.bass);
+  u.mid_energy = Math.min(2.5, f.mid);
+  u.treb_energy = Math.min(2.5, f.treb);
+
+  api.warp(warp_pass);
+  api.display(display_pass);
+}

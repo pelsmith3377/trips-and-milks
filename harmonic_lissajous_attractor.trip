@@ -1,0 +1,302 @@
+/* cantrip
+// Harmonic Lissajous Attractor — A constantly morphing 3D Lissajous attractor
+// whose frequency ratios, phase folds, and harmonic overtones continuously
+// evolve, weaving luminous silk ribbons and glinting sparks under an orbiting lens.
+
+{
+  "file_format_version": 1,
+  "license": "CC0",
+  "rating": 0,
+  "assets": []
+}
+*/
+
+const kParticles = 24576; // Try 12288 on mobile or 49152 for a denser veil.
+const kSparks = 4096;     // Number of bright, round tips riding the strands.
+const kSeed = 419;        // Repeatable particle arrangement.
+const kLife = 6.4;        // Seconds before a filament grain respawns.
+const kTrail = 0.24;      // Seconds of 3D ribbon history per particle.
+const kFlowSpeed = 0.42;  // Parametric travel speed along the Lissajous curve.
+const kAttract = 4.2;     // Pull rate toward the live morphing attractor manifold.
+const kMorphSec = 9.0;    // Seconds spent per harmonic ratio transition cycle.
+const kOrbit = 0.19;      // Camera orbit speed in radians per second.
+const kDistance = 3.35;   // Average camera distance from the attractor center.
+const kAperture = 0.024;  // Depth-of-field defocus. Zero keeps all depths sharp.
+const kMusic = 1.0;       // Audio reactivity strength (0 disables audio response).
+const kExposure = 1.05;   // Brightness before highlight compression.
+const kInk = 0.16;        // Light deposited along each ribbon strand.
+const kGlint = 1.85;      // Brightness of the sparkling head points.
+
+// Curated sequence of resonant 3D Lissajous frequency triplets [wx, wy, wz].
+const kRatios = [
+  [3, 2, 5],
+  [5, 4, 3],
+  [2, 5, 7],
+  [4, 3, 7],
+  [5, 3, 8],
+  [7, 5, 4],
+  [3, 5, 4],
+  [6, 5, 7],
+];
+
+let camera;
+let attractor;
+let trails;
+let sparks;
+let clear;
+let glow;
+let finish;
+
+function smoothstep(edge0, edge1, x) {
+  const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
+
+function init() {
+  u.dt = 0;
+  u.clock = 0;
+  u.wx = kRatios[0][0];
+  u.wy = kRatios[0][1];
+  u.wz = kRatios[0][2];
+  u.px = 0.0;
+  u.py = 1.0472;
+  u.pz = 2.0944;
+  u.overtone = 0.14;
+  u.scale = 1.0;
+  u.hue = 0.0;
+  u.push = 0.0;
+  u.swell = 0.0;
+  u.flash = 0.0;
+  u.focus = kDistance - 0.35;
+
+  attractor = api.particles({
+    count: kParticles,
+    space: 'world',
+    mode: 'continuous',
+    lifetime: kLife,
+    fade: 0.55,
+    stagger: true,
+    seed: kSeed,
+    data: 'vec2f',          // p.data.x = curve parameter s, p.data.y = tube phase.
+    shader: motion,
+  });
+
+  camera = api.camera({fov: 0.98, near: 0.06, far: 14});
+  const optics = {shader: lens, min_radius_px: 1.35};
+  trails = attractor.ribbons({
+    ...optics,
+    segments: 3,
+    seconds: kTrail,
+    gain: kInk * 24576 / kParticles,
+  });
+  sparks = attractor.dots({
+    ...optics,
+    count: Math.min(kSparks, kParticles),
+    size: 2.1,
+    gain: kGlint,
+  });
+
+  clear = api.pass({shader: sky});
+  glow = api.blur({source_image: 'display', wgsl_function_prefix: 'halo', levels: 3});
+  finish = api.pass({shader: print});
+}
+
+// Orbit smoothly around the morphing 3D knot and adjust focal depth.
+function aim(t) {
+  const azimuth = 0.4 + kOrbit * t;
+  const tilt = 0.24 + 0.38 * Math.sin(0.23 * t + 0.5);
+  const dist = kDistance + 0.26 * Math.cos(0.31 * t + 1.1);
+  const r = dist * Math.cos(tilt);
+  camera.position = [
+    r * Math.sin(azimuth),
+    dist * Math.sin(tilt),
+    r * Math.cos(azimuth),
+  ];
+  camera.target = [0, 0.05 * Math.sin(0.34 * t), 0];
+  u.focus = dist - 0.38 + 0.28 * Math.sin(0.47 * t);
+}
+
+// Continuously morph frequency ratios, phase offsets, and audio envelopes.
+function frame(f) {
+  const dt = Math.min(0.05, Math.max(0.0005, f.dt));
+  const gate = f.rms > 0.001 ? kMusic : 0;
+
+  const bass = Math.min(1, Math.max(0, f.bass - f.bass_att));
+  const mid = Math.min(1.5, Math.max(0, f.mid_att - 0.65));
+  const treble = Math.min(1, Math.max(0, f.treb - f.treb_att));
+
+  u.push = Math.max(gate * bass, u.push * Math.exp(-4.2 * dt));
+  u.swell = u.swell + (gate * mid - u.swell) * (1 - Math.exp(-3.0 * dt));
+  u.flash = Math.max(gate * treble, u.flash * Math.exp(-7.5 * dt));
+
+  u.dt = dt;
+  u.clock += dt * (1.0 + 0.28 * u.push);
+
+  // Smoothly dwell on each resonant triplet, then glide into the next.
+  const cycle = u.clock / kMorphSec;
+  const idxA = Math.floor(cycle) % kRatios.length;
+  const idxB = (idxA + 1) % kRatios.length;
+  const frac = cycle - Math.floor(cycle);
+  const blend = smoothstep(0.28, 0.92, frac);
+
+  const a = kRatios[idxA];
+  const b = kRatios[idxB];
+  u.wx = a[0] + (b[0] - a[0]) * blend + 0.03 * Math.sin(0.41 * u.clock);
+  u.wy = a[1] + (b[1] - a[1]) * blend + 0.03 * Math.cos(0.37 * u.clock);
+  u.wz = a[2] + (b[2] - a[2]) * blend + 0.03 * Math.sin(0.29 * u.clock + 1.2);
+
+  // Mutually incommensurate phase drift continuously turns the knot inside-out.
+  u.px += dt * (0.23 + 0.14 * u.push);
+  u.py += dt * (0.31 + 0.12 * u.swell);
+  u.pz += dt * (0.19 + 0.10 * u.flash);
+
+  u.overtone = 0.13 + 0.08 * Math.sin(0.27 * u.clock) + 0.09 * u.swell;
+  u.scale = 1.0 + 0.07 * u.push;
+  u.hue = 0.042 * u.clock;
+
+  aim(u.clock);
+  api.warp_prep();
+  api.warp(clear);
+  trails.draw('warp', {camera});
+  sparks.draw('warp', {camera});
+  api.display_prep();
+  api.display(finish);
+}
+
+function warp_prep() {
+  attractor.run({dt: u.dt});
+}
+
+function display_prep() {
+  glow.run();
+}
+
+const motion = wgsl`
+  const kWidth = 0.0062;             // Core radius of a strand in world space.
+  const kFlow = f32(${kFlowSpeed});  // Base angular flow along the attractor.
+  const kPull = f32(${kAttract});    // Convergence speed onto the live manifold.
+  const kTau = 6.2831853;
+
+  // Evaluate a 3-lane morphing 3D Lissajous attractor with harmonic overtones.
+  fn lissajous(s: f32, lane: f32, seed: f32, tube: f32, t: f32) -> vec3f {
+    let lane_phase = lane * 1.0471976; // 60-degree phase braid between lanes.
+    let lane_scale = select(select(1.00, 0.87, lane == 1.0), 1.11, lane == 2.0);
+    let freq_shift = select(1.0, 1.0 + 0.015 * sin(0.21 * t), lane == 2.0);
+
+    let ax = u.wx * freq_shift * s + u.px + lane_phase;
+    let ay = u.wy * freq_shift * s + u.py - 0.7 * lane_phase;
+    let az = u.wz * freq_shift * s + u.pz + 0.5 * lane_phase;
+
+    // Primary 3D Lissajous knot plus secondary coupled harmonic overtone.
+    let m = u.overtone * select(1.0, 1.35, lane == 2.0);
+    let base = vec3f(
+      1.06 * sin(ax) + m * sin((u.wx + 2.0) * s - u.py),
+      0.96 * sin(ay) + m * cos((u.wy + 1.0) * s + u.pz),
+      1.06 * sin(az) + m * sin((u.wz - 1.0) * s + u.px)
+    );
+
+    // Subtle helical tube spread gives each filament luminous volume.
+    let ang = kTau * tube + 2.0 * s + 0.6 * t;
+    let spread = (0.022 + 0.065 * pow(seed, 3.0)) * select(1.0, 1.45, lane == 2.0);
+    let offset = spread * vec3f(cos(ang), sin(ang) * cos(0.7 * ang), sin(ang) * sin(0.7 * ang));
+
+    return (base * lane_scale + offset) * u.scale;
+  }
+
+  fn palette(t: f32) -> vec3f {
+    return 0.52 + 0.48 * cos(kTau * (t + vec3f(0.00, 0.33, 0.67)));
+  }
+
+  // Place each grain directly onto the current Lissajous manifold at birth.
+  fn spawn(p: Particle) -> Particle {
+    var q = p;
+    let r = p.random;
+    let lane = f32(p.id % 3u);
+    let s0 = kTau * r.x;
+    q.data = vec2f(s0, r.y);
+    q.pos = lissajous(s0, lane, p.seed, r.y, u.clock);
+    q.radius = kWidth * (0.65 + 0.55 * p.seed);
+    q.rgb = vec3f(0.2, 0.4, 0.8);
+    return q;
+  }
+
+  // Advance along the curve and smoothly relax onto the morphing attractor.
+  fn update(p: Particle, dt: f32) -> Particle {
+    var q = p;
+    let seed = p.seed;
+    let lane = f32(p.id % 3u);
+    let dir = select(1.0, -1.0, lane == 1.0);
+    let speed = kFlow * dir * (0.72 + 0.56 * seed) * (1.0 + 0.85 * u.push);
+    let s = p.data.x + speed * dt;
+    q.data = vec2f(s, p.data.y);
+
+    let goal_pos = lissajous(s, lane, seed, p.data.y, u.clock);
+    let pull = 1.0 - exp(-kPull * dt);
+    q.pos = mix(p.pos, goal_pos, pull);
+
+    // Rich jewel-toned palette that shifts across lanes, curve phase, and time.
+    let cphase = fract(seed * 19.73);
+    let cyan = mix(vec3f(0.02, 0.28, 0.82), vec3f(0.06, 0.98, 0.92), cphase);
+    let amber = mix(vec3f(0.95, 0.14, 0.22), vec3f(1.0, 0.72, 0.18), cphase);
+    let violet = mix(vec3f(0.28, 0.08, 0.92), vec3f(0.88, 0.32, 0.98), cphase);
+    let lane_tint = select(select(cyan, amber, lane == 1.0), violet, lane == 2.0);
+    let irid = palette(u.hue + 0.08 * sin(s) + 0.18 * length(q.pos));
+    let tint = mix(lane_tint, irid, 0.34);
+
+    // Select grains flare like bright sparks along the braids on treble hits.
+    let star = pow(fract(83.7 * seed), 24.0);
+    let twinkle = pow(0.5 + 0.5 * sin(5.2 * u.clock + 117.0 * seed), 4.0);
+    let glint = star * (0.55 + twinkle * (1.9 + 4.5 * u.flash));
+
+    // Slightly brighten regions of active morphing where grains pull into place.
+    let tension = clamp(length(goal_pos - p.pos) * 3.5, 0.0, 1.0);
+    let light = tint * (0.24 + 0.82 * seed + 0.38 * tension + glint)
+              + vec3f(0.14, 0.16, 0.20) * glint * glint;
+
+    q.rgb = light;
+    q.radius = kWidth * (0.62 + 0.54 * seed + 0.95 * star);
+    return q;
+  }
+`;
+
+const lens = wgsl`
+  // Softly dim the far side of the knot for stronger 3D depth separation.
+  fn haze(z: f32) -> f32 {
+    return 0.20 + 0.92 * (1.0 - smoothstep(-0.95, 1.55, z - u.focus));
+  }
+
+  // Share the same depth-dependent defocus between ribbons and spark heads.
+  fn blur_radius(z: f32) -> f32 {
+    return f32(${kAperture}) * abs(1.0 / z - 1.0 / u.focus);
+  }
+
+  // Soft glowing core with a delicate halo for the spark points.
+  fn dot_alpha(k: f32) -> f32 {
+    return k * k * (0.28 + 0.72 * k);
+  }
+`;
+
+const sky = wgsl`
+  // Start each frame clean so camera orbits never smear old frames.
+  @fragment
+  fn main() -> @location(0) vec4f {
+    return vec4f(0.0, 0.0, 0.0, 1.0);
+  }
+`;
+
+const print = wgsl`
+  const kGlow = 0.31;  // Multi-scale bloom around bright intersections.
+  texture display;
+
+  // Compress HDR highlights gently over a subtle midnight-indigo vignette.
+  @fragment
+  fn main(v: CantripVertex) -> @location(0) vec4f {
+    let base = textureSample(display, linear_clamp, v.uv).rgb;
+    let bloom = halo1(v.uv).rgb + 1.2 * halo3(v.uv).rgb;
+    let c = f32(${kExposure}) * (base + kGlow * bloom);
+    let r2 = dot(v.xy, v.xy);
+    let backdrop = vec3f(0.0018, 0.0032, 0.011) * exp(-1.6 * r2)
+                 + vec3f(0.0005, 0.0008, 0.003);
+    return vec4f(backdrop + c / (1.0 + 0.42 * c), 1.0);
+  }
+`;
