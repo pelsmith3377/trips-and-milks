@@ -1,0 +1,317 @@
+/* cantrip
+// All-in-one showcase of Cantrip's 5 big GPU upgrades:
+// 1) Native GPU fluid sim  2) Particle engine (65k streaks)  3) JFA Distance Fields
+// 4) Procedural 3D noise   5) Multi-level Linear HDR Bloom
+{
+  "file_format_version": 1,
+  "render_scale": 1.0,
+  "run_at_30_hz": false,
+  "license": "CC0",
+  "rating": 0,
+  "assets": []
+}
+*/
+
+const kParticleCount = 65536;  // try bumping to 200000+ on a fast GPU!
+const kBloomGain = 0.48;       // linear HDR glow strength
+const kTrailDecay = 0.92;      // fluid trail persistence per 60Hz frame
+const kGateThresh = 0.001;     // f.rms silence gate
+
+let fluid;
+let particles;
+let streaks;
+let maskTex;
+let maskPass;
+let sdf;
+let noise3;
+let warpPass;
+let bloom;
+let compPass;
+let legendText;
+let gateEnv = 0.0;
+
+function init() {
+  u.gate = 0.0;
+  u.bass_hit = 0.0;
+  u.mid_hit = 0.0;
+  u.treb_hit = 0.0;
+
+  // 1) NATIVE GPU FLUID SIM
+  fluid = api.fluid({
+    wgsl_function_prefix: 'flow',
+    size: 96,
+    velocity_decay: 0.35,
+    vorticity_confinement: 2.2,
+    noise_strength: 0.45,
+    noise_size: 0.18,
+    noise_rate: 0.45,
+    boundary: 'wrap',
+  });
+
+  // 2) 3D PROCEDURAL NOISE (Perlin, C2 quintic, 3 octaves)
+  noise3 = api.noise3({
+    name: 'nebula',
+    type: 'perlin',
+    interpolation: '30_quintic',
+    octaves: 3,
+    lacunarity: 2.0,
+    gain: 0.45,
+  });
+
+  // 3) JFA SIGNED DISTANCE FIELD (from a live animated mask texture)
+  maskTex = api.texture({
+    name: 'shape_mask',
+    scale: 0.5,
+    format: 'rgba8unorm',
+  });
+
+  maskPass = api.pass({
+    name: 'draw_mask',
+    output: maskTex,
+    shader: wgsl`
+      @fragment fn main(input: CantripVertex) -> @location(0) vec4f {
+        let p = input.xy;
+        let t = f.time * 0.55;
+        let c = cos(t);
+        let s = sin(t);
+        let rp = vec2f(p.x * c - p.y * s, p.x * s + p.y * c);
+
+        // Pulsing 5-petal star/flower mask driven by bass
+        let ang = atan2(rp.y, rp.x);
+        let rad = length(rp);
+        let petal = 0.17 + 0.055 * cos(ang * 5.0 + f.time * 0.9) + 0.05 * u.bass_hit;
+        let inside = select(0.0, 1.0, rad < petal);
+        return vec4f(inside, 0.0, 0.0, 1.0);
+      }
+    `,
+  });
+
+  sdf = api.distance_field({
+    source_image: maskTex,
+    source_channel: 'r',
+    threshold: 0.5,
+    max_distance: 0.35,
+    scale: 0.5,
+    channels_out: 1,
+    name: 'shape_sdf',
+  });
+
+  // 4) GPU PARTICLE ENGINE (riding the fluid velocity field)
+  particles = api.particles({
+    count: kParticleCount,
+    space: 'screen',
+    mode: 'continuous',
+    lifetime: 3.2,
+    fade: 0.5,
+    stagger: true,
+    velocity: fluid,
+    integration: 'midpoint',
+    shader: wgsl`
+      fn palette(t: f32) -> vec3f {
+        let a = vec3f(0.50, 0.45, 0.55);
+        let b = vec3f(0.50, 0.45, 0.45);
+        let c = vec3f(1.00, 1.00, 0.90);
+        let d = vec3f(0.00, 0.33, 0.67);
+        return max(a + b * cos(6.2831853 * (c * t + d)), vec3f(0.05));
+      }
+
+      fn spawn(p: Particle) -> Particle {
+        var q = p;
+        let ang = p.random.x * 6.2831853;
+        let r = mix(0.14, 0.85, sqrt(p.random.y));
+        q.pos = vec3f(cos(ang) * r * f.extent.x, sin(ang) * r * f.extent.y, 0.0);
+        q.radius = mix(0.0018, 0.0042, p.random.z);
+        q.rgb = palette(p.random.w + f.time * 0.06) * 1.4;
+        return q;
+      }
+
+      fn update(p: Particle, dt: f32) -> Particle {
+        var q = p;
+        var wrapped = false;
+        if (q.pos.x > f.extent.x)  { q.pos.x -= 2.0 * f.extent.x; wrapped = true; }
+        if (q.pos.x < -f.extent.x) { q.pos.x += 2.0 * f.extent.x; wrapped = true; }
+        if (q.pos.y > f.extent.y)  { q.pos.y -= 2.0 * f.extent.y; wrapped = true; }
+        if (q.pos.y < -f.extent.y) { q.pos.y += 2.0 * f.extent.y; wrapped = true; }
+        if (wrapped) {
+          q.reset = true;
+        }
+        let uv = 0.5 + vec2f(0.5, -0.5) * q.pos.xy / f.extent;
+        let spd = flow_speed(uv);
+        let hue = fract(q.seed + spd * 0.35 + f.time * 0.05);
+        q.rgb = palette(hue) * (0.75 + spd * 1.8 + u.treb_hit * 0.8);
+        return q;
+      }
+    `,
+  });
+
+  streaks = particles.streaks({
+    min_radius_px: 1.1,
+    falloff: 2.4,
+    shutter: 0.045,
+    max_length: 0.08,
+    blend: 'add',
+  });
+
+  // STAGE 2 WARP PASS: Advect previous frame with fluid + layer 3D noise + JFA SDF contours
+  warpPass = api.pass({
+    name: 'fluid_sdf_warp',
+    shader: wgsl`
+      texture warp;
+      texture shape_sdf;
+
+      fn neon_palette(t: f32) -> vec3f {
+        let a = vec3f(0.45, 0.45, 0.55);
+        let b = vec3f(0.50, 0.45, 0.45);
+        let c = vec3f(1.00, 0.90, 0.85);
+        let d = vec3f(0.15, 0.45, 0.75);
+        return max(a + b * cos(6.2831853 * (c * t + d)), vec3f(0.02));
+      }
+
+      @fragment fn main(input: CantripVertex) -> @location(0) vec4f {
+        let uv = input.uv;
+
+        // Advect previous frame's trails along the GPU fluid velocity field
+        let prev = flow_advect(warp, uv).rgb;
+        let decay = pow(${kTrailDecay}, f.motion_pow);
+        var col = prev * decay;
+
+        // Sample 3D Perlin noise (evolving smoothly along Z over time)
+        let n_val = nebula(vec3f(input.xy * 2.4, f.time * 0.22));
+        let curl_v = flow_curl(uv);
+
+        // Glowing 3D-noise mist energized by fluid vorticity (curl)
+        let mist_col = neon_palette(n_val * 0.6 + f.time * 0.04);
+        col += mist_col * abs(curl_v) * 0.012 * f.motion_pow;
+
+        // Sample JFA Signed Distance Field: d < 0 inside, d > 0 outside
+        let dist = textureSample(shape_sdf, linear_clamp, uv).r;
+
+        // Crisp neon outline right on the zero-crossing (dist == 0)
+        let edge_glow = exp(-abs(dist) * 140.0) * (1.2 + u.bass_hit * 1.4);
+
+        // Animated topographic ripple rings radiating outward using exact SDF distance
+        let wave_phase = dist * 55.0 - f.time * 3.5 + n_val * 1.6;
+        let rings = pow(max(0.0, cos(wave_phase)), 14.0) * smoothstep(0.32, 0.01, dist) * step(0.0, dist);
+        let ring_col = neon_palette(dist * 3.5 - f.time * 0.12);
+
+        col += ring_col * (edge_glow * 0.35 + rings * (0.14 + u.mid_hit * 0.22)) * f.motion_pow;
+
+        return vec4f(col, 1.0);
+      }
+    `,
+  });
+
+  // 5) MULTI-LEVEL LINEAR HDR BLOOM
+  bloom = api.blur({
+    wgsl_function_prefix: 'glow',
+    source_image: 'warp',
+    source_channels: 'rgb',
+    levels: 4,
+    precision: 'f16',
+  });
+
+  compPass = api.pass({
+    name: 'hdr_comp',
+    shader: wgsl`
+      texture display;
+      const kGain: f32 = ${kBloomGain};
+
+      @fragment fn main(input: CantripVertex) -> @location(0) vec4f {
+        let base = textureSample(display, linear_clamp, input.uv).rgb;
+        let b1 = glow1(input.uv) * 0.50;
+        let b2 = glow2(input.uv) * 0.35;
+        let b3 = glow3(input.uv) * 0.25;
+        let b4 = glow4(input.uv) * 0.18;
+        let hdr = base + (b1 + b2 + b3 + b4) * kGain;
+
+        // Soft HDR tonemap so super-bright particle streaks stay vivid, not flat white
+        let mapped = hdr / (vec3f(1.0) + hdr * 0.28);
+        return vec4f(mapped, 1.0);
+      }
+    `,
+  });
+
+  legendText = api.text({
+    size: 0.020,
+    style: 'font-family: system-ui, -apple-system, sans-serif; font-weight: 600;',
+    background: [0.0, 0.0, 0.0, 0.45],
+  });
+}
+
+function warp_prep(f) {
+  // 1) Update animated mask & compute JFA Signed Distance Field
+  maskPass.run();
+  sdf.run();
+
+  // 2) Inject audio-reactive fluid jets & vortices
+  const t = f.time;
+  const jetStrength = 1.6 + u.bass_hit * 4.5;
+  const ang1 = t * 0.7;
+  const ang2 = t * 0.7 + Math.PI;
+
+  fluid.jet({
+    xy: [Math.cos(ang1) * 0.42, Math.sin(ang1) * 0.32],
+    radius: 0.16,
+    acceleration: [-Math.sin(ang1) * jetStrength, Math.cos(ang1) * jetStrength],
+  });
+  fluid.jet({
+    xy: [Math.cos(ang2) * 0.42, Math.sin(ang2) * 0.32],
+    radius: 0.16,
+    acceleration: [-Math.sin(ang2) * jetStrength, Math.cos(ang2) * jetStrength],
+  });
+
+  if (u.bass_hit > 0.35) {
+    fluid.impulse({
+      xy: [0.0, 0.0],
+      radius: 0.28,
+      radial: u.bass_hit * 1.4,
+    });
+  }
+
+  fluid.vortex({
+    xy: [Math.sin(t * 0.4) * 0.35, Math.cos(t * 0.5) * 0.25],
+    radius: 0.24,
+    strength: 1.8 + u.mid_hit * 2.5,
+  });
+
+  // 3) Step fluid sim, then advect 65k particles through the fluid
+  fluid.run();
+  particles.run();
+}
+
+function display_prep(disp, f) {
+  bloom.run();
+}
+
+function frame(f) {
+  const targetGate = f.rms > kGateThresh ? 1.0 : 0.0;
+  const rate = targetGate > gateEnv ? 18.0 : 5.0;
+  gateEnv += (targetGate - gateEnv) * (1.0 - Math.exp(-rate * f.dt));
+
+  u.gate = gateEnv;
+  u.bass_hit = Math.max(0.0, (f.bass - 1.0) * 1.2) * gateEnv;
+  u.mid_hit  = Math.max(0.0, (f.mid - 1.0) * 1.2) * gateEnv;
+  u.treb_hit = Math.max(0.0, (f.treb - 1.0) * 1.2) * gateEnv;
+
+  // Stage 1: Run fluid, particles, mask, and JFA distance field
+  api.warp_prep();
+
+  // Stage 2: Advect trails + draw 3D noise & SDF contour rings
+  api.warp(warpPass);
+
+  // Stage 3: Draw 65k glowing particle streaks into warp (so they leave fluid trails!)
+  streaks.draw('warp', { gain: 0.85 });
+
+  // Stage 4: Crisp bottom legend on display (unaffected by warp bloom)
+  const maxDim = Math.max(f.width, f.height);
+  const ey = f.height / maxDim;
+  legendText.draw(
+    'display',
+    '<span style="color:#7ce6da">CANTRIP 5-IN-1:</span>  <span style="color:#d8e2ee">GPU Fluid Sim • 65k Particle Streaks • JFA Distance Field Rings • 3D Perlin Noise • 4-Level HDR Bloom</span>',
+    { ss_pos: [0.0, -ey + 0.05], anchor: 'center' }
+  );
+
+  // Stages 5 & 6: Compute HDR bloom and composite to screen
+  api.display_prep();
+  api.display(compPass);
+}

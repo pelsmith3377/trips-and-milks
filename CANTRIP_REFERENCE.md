@@ -71,8 +71,8 @@ Stage 6: api.display(pass?)    -> REQUIRED; reads display    [writes screen; no 
 ### Coordinate Systems, Color & Samplers
 - **Cantrip XY**: origin `(0,0)` center, `+X` right, `+Y` up; long side = 2 units (`[-1, 1]`), short side = `[-short/long, +short/long]` = `[-f.extent, +f.extent]`.
 - **UV**: `(0,0)` top-left, `(1,1)` bottom-right.
-  - XY -> UV: `cantrip_uv(xy)` or `0.5 + vec2f(0.5, -0.5) * xy / f.extent`
-  - XY -> clip: `cantrip_position(xy)`
+  - XY -> UV: `cantrip_uv(xy)` (**grid/vertex shaders ONLY**) or `0.5 + vec2f(0.5, -0.5) * xy / f.extent` (**works in any shader, incl. particles/compute**)
+  - XY -> clip: `cantrip_position(xy)` (**grid/vertex shaders ONLY**)
 - **Color**: Linear HDR (`rgba16float`) everywhere by default. Built-in WGSL helpers (auto-injected, reserved names):
   - `linear_to_srgb(vec3f) -> vec3f`
   - `srgb_to_linear(vec3f) -> vec3f`
