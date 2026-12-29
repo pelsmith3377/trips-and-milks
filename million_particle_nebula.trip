@@ -1,0 +1,240 @@
+/* cantrip
+// Million Particle Nebula — Showcases Cantrip's 1,000,000-particle GPU engine
+// advected through a shared 2D curl-noise current, with full-spectrum rainbow
+// illumination, bass shockwaves, silky feedback streaks, and 3-level HDR bloom.
+
+{
+  "file_format_version": 1,
+  "license": "CC0",
+  "rating": 0,
+  "assets": []
+}
+*/
+
+const kParticleCount = 1000000; // Total GPU particles (1 to 1000000; try 250000 or 500000 on lighter GPUs).
+const kSparks = 8192;           // Sharp foreground stardust dots drawn outside feedback.
+const kSeed = 919;              // Curl-noise geography seed.
+const kFieldRes = 256;          // Shared 2D curl-noise map resolution on the long side.
+const kCells = 3.4;             // Large eddies across the canvas.
+const kOctaves = 3;             // Curl-noise octaves (baked once per frame).
+const kGain = 0.34;             // Fine-eddy strength in the curl field.
+const kSpeed = 0.22;            // Base particle drift speed in Cantrip XY/s.
+const kEvolve = 0.085;          // Speed through 3D noise Z (how fast eddies morph).
+const kLife = 4.8;              // Particle lifetime in seconds.
+const kTrail = 0.095;           // Feedback afterglow half-life in seconds.
+const kMusic = 1.0;             // Audio reactivity multiplier (0 disables audio response).
+const kInk = 0.011;             // Base brightness per streak at 1,000,000 particles (auto-scales).
+const kGlint = 1.35;            // Brightness of foreground stardust dots.
+const kExposure = 1.05;         // Final brightness before HDR highlight compression.
+
+let field;
+let cloud;
+let strokes;
+let tips;
+let fade;
+let halo;
+let finish;
+
+function init() {
+  const wind = api.noise3({
+    name: 'nebula_wind',
+    seed: kSeed,
+    octaves: kOctaves,
+    gain: kGain,
+  });
+  field = wind.curl2({
+    name: 'nebula_curl',
+    long_side: kFieldRes,
+    frequency: kCells,
+    padding: 0.08,
+  });
+
+  u.first = 1;
+  u.clock = 0;
+  u.dt = 0;
+  u.gate = 0;
+  u.push = 0;
+  u.swell = 0;
+  u.flash = 0;
+  u.hue = 0;
+  u.keep = 0;
+
+  // Compact 48-byte/slot particle system (48 MiB at 1,000,000 particles) with Euler advection.
+  cloud = api.particles({
+    count: kParticleCount,
+    space: 'screen',
+    mode: 'continuous',
+    lifetime: kLife,
+    fade: 0.45,
+    stagger: true,
+    seed: kSeed,
+    velocity: field,
+    integration: 'euler',
+    shader: motion,
+  });
+
+  // Auto-scale streak gain so exposure stays balanced at any kParticleCount.
+  const aspect = Math.min(api.width, api.height) / Math.max(api.width, api.height);
+  const density = Math.min(40.0, (1000000 / Math.max(1, kParticleCount)) * (aspect / 0.5625));
+
+  strokes = cloud.streaks({
+    shutter: 'frame',
+    max_length: 0.028,
+    min_radius_px: 0.95,
+    gain: kInk * density,
+    falloff: 2.2,
+    blend: 'add',
+  });
+
+  tips = cloud.dots({
+    count: Math.min(kSparks, kParticleCount),
+    size: 2.2,
+    min_radius_px: 1.3,
+    gain: kGlint,
+    falloff: 2.2,
+    blend: 'add',
+  });
+
+  fade = api.pass({shader: afterglow});
+  halo = api.blur({
+    source_image: 'display',
+    wgsl_function_prefix: 'glow',
+    source_channels: 'rgb',
+    levels: 3,
+    precision: 'f16',
+  });
+  finish = api.pass({shader: print});
+}
+
+function frame(f) {
+  const dt = Math.min(0.05, Math.max(0.0005, f.dt));
+  const rawGate = f.rms > 0.001 ? kMusic : 0.0;
+  const gateRate = rawGate > u.gate ? 14.0 : 4.0;
+  u.gate += (rawGate - u.gate) * (1.0 - Math.exp(-gateRate * dt));
+
+  const bass = Math.min(1.5, Math.max(0.0, f.bass - f.bass_att));
+  const mid = Math.min(1.5, Math.max(0.0, f.mid_att - 0.65));
+  const treb = Math.min(1.5, Math.max(0.0, f.treb - f.treb_att));
+
+  u.push = Math.max(u.gate * bass, u.push * Math.exp(-4.8 * dt));
+  u.swell += (u.gate * mid - u.swell) * (1.0 - Math.exp(-3.2 * dt));
+  u.flash = Math.max(u.gate * treb, u.flash * Math.exp(-7.5 * dt));
+
+  u.dt = dt;
+  u.clock += dt * (1.0 + 0.65 * u.push + 0.35 * u.swell);
+  u.hue = 0.045 * f.time;
+  u.keep = u.first ? 0.0 : Math.pow(0.5, dt / kTrail);
+
+  api.warp_prep();
+  api.warp(fade);
+  strokes.draw('warp', {gain: 1.0 + u.first});
+  tips.draw('display');
+  api.display_prep();
+  api.display(finish);
+  u.first = 0;
+}
+
+function warp_prep() {
+  const z = (0.42 + kEvolve * u.clock) % 64.0;
+  field.run(z);
+  cloud.run({
+    dt: u.dt,
+    speed: kSpeed * (1.0 + 2.2 * u.push + 0.45 * u.swell),
+  });
+}
+
+function display_prep() {
+  halo.run();
+}
+
+const motion = wgsl`
+  const kWidth = 0.00095;  // Microscopic grain radius for a 1M-particle silk cloud.
+  const kTau = 6.2831853;
+  const kArms = 5.0;       // Spiral emitter arms feeding the curl currents.
+
+  fn palette(t: f32) -> vec3f {
+    return 0.50 + 0.50 * cos(kTau * (t + vec3f(0.00, 0.33, 0.67)));
+  }
+
+  // Recycle particles before they leave the padded curl-noise domain.
+  fn recycle(p: Particle) -> bool {
+    return any(abs(p.pos.xy) > 1.07 * f.extent);
+  }
+
+  // Seed 70% along rotating harmonic spiral arms and 30% as ambient cosmic dust.
+  fn spawn(p: Particle) -> Particle {
+    var q = p;
+    let r = p.random;
+    let is_dust = r.w < 0.30;
+    let arm = floor(r.y * kArms);
+    let rad = sqrt(r.x);
+    let a = arm * (kTau / kArms) + 3.2 * rad + 0.35 * u.clock;
+    let fuzz = (fract(r.y * kArms) - 0.5) * 0.14;
+    let spiral_xy = vec2f(cos(a), sin(a)) * (rad * 0.92 + fuzz) * f.extent;
+    let dust_xy = (2.0 * r.xy - 1.0) * 1.02 * f.extent;
+    q.pos = vec3f(select(spiral_xy, dust_xy, is_dust), 0.0);
+    q.radius = kWidth * (0.65 + 0.70 * p.seed);
+    q.rgb = vec3f(0.0);
+    return q;
+  }
+
+  // Tune every particle to a frequency bin in the 10-level log spectrum.
+  fn update(p: Particle, dt: f32) -> Particle {
+    var q = p;
+    let seed = p.seed;
+
+    // Gentle outward radial shockwave on bass kicks.
+    let dist = length(q.pos.xy);
+    let rdir = q.pos.xy / max(dist, 0.001);
+    let wave_push = 0.34 * u.push * (0.35 + 0.65 * exp(-2.2 * dist));
+    q.pos += vec3f(rdir * (wave_push * dt), 0.0);
+
+    // Sample the particle's assigned musical frequency (bass -> mid -> treble).
+    let sp = textureSampleLevel(spectrum, linear_clamp, vec2f(seed, 0.5), 2.5).rg * u.gate;
+    let energy = clamp(sp.r, 0.0, 2.0);
+    let slow_e = clamp(sp.g, 0.0, 2.0);
+
+    // Full-spectrum rainbow palette drifting slowly with time and position.
+    let col = palette(seed * 0.88 + u.hue + 0.12 * dist);
+
+    // Sparkling stardust glints that flare sharply on treble hits.
+    let star = pow(fract(89.3 * seed), 22.0);
+    let twinkle = pow(0.5 + 0.5 * sin(5.6 * u.clock + 103.0 * seed), 4.0);
+    let glint = star * (0.55 + twinkle * (1.8 + 4.8 * u.flash));
+
+    // Smoothly dim near the screen border to prevent hard clipping edges.
+    let edge = max(abs(q.pos.x) / f.extent.x, abs(q.pos.y) / f.extent.y);
+    let dim = 1.0 - smoothstep(0.92, 1.06, edge);
+
+    let boost = 1.0 + 2.8 * energy + 0.9 * slow_e;
+    let hot = vec3f(0.22, 0.24, 0.28) * (glint * glint + 0.35 * energy * energy);
+    q.rgb = (col * (0.28 + 0.85 * seed * seed + 1.6 * glint) * boost + hot) * dim;
+    q.radius = kWidth * (0.60 + 0.65 * seed + 0.85 * star) * (1.0 + 0.55 * energy);
+    return q;
+  }
+`;
+
+const afterglow = wgsl`
+  texture warp;
+
+  // Exponential decay in real seconds, independent of frame rate.
+  @fragment
+  fn main(v: CantripVertex) -> @location(0) vec4f {
+    return vec4f(textureSample(warp, linear_clamp, v.uv).rgb * u.keep, 1.0);
+  }
+`;
+
+const print = wgsl`
+  const kGlow = 0.28;  // Scattered HDR bloom around bright filaments.
+  texture display;
+
+  // Soft highlight roll-off over a deep obsidian-indigo ground.
+  @fragment
+  fn main(v: CantripVertex) -> @location(0) vec4f {
+    let base = textureSample(display, linear_clamp, v.uv).rgb;
+    let veil = glow1(v.uv) + 0.95 * glow3(v.uv);
+    let c = f32(${kExposure}) * (base + kGlow * veil);
+    let night = vec3f(0.0010, 0.0014, 0.0050);
+    return vec4f(night + c / (vec3f(1.0) + 0.46 * c), 1.0);
+  }
+`;
