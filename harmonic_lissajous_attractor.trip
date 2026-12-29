@@ -23,6 +23,8 @@ const kOrbit = 0.19;      // Camera orbit speed in radians per second.
 const kDistance = 3.35;   // Average camera distance from the attractor center.
 const kAperture = 0.024;  // Depth-of-field defocus. Zero keeps all depths sharp.
 const kMusic = 1.0;       // Audio reactivity strength (0 disables audio response).
+const kSpecGlow = 1.35;   // How strongly the spectrum illuminates & swells the strands.
+const kSpecHalo = 0.55;   // Ambient radial spectrum corona behind the knot (0 disables).
 const kExposure = 1.05;   // Brightness before highlight compression.
 const kInk = 0.16;        // Light deposited along each ribbon strand.
 const kGlint = 1.85;      // Brightness of the sparkling head points.
@@ -67,6 +69,7 @@ function init() {
   u.push = 0.0;
   u.swell = 0.0;
   u.flash = 0.0;
+  u.music_gate = 0.0;
   u.focus = kDistance - 0.35;
 
   attractor = api.particles({
@@ -120,6 +123,8 @@ function aim(t) {
 function frame(f) {
   const dt = Math.min(0.05, Math.max(0.0005, f.dt));
   const gate = f.rms > 0.001 ? kMusic : 0;
+  const gateRate = gate > u.music_gate ? 14.0 : 4.0;
+  u.music_gate += (gate - u.music_gate) * (1 - Math.exp(-gateRate * dt));
 
   const bass = Math.min(1, Math.max(0, f.bass - f.bass_att));
   const mid = Math.min(1.5, Math.max(0, f.mid_att - 0.65));
@@ -175,10 +180,11 @@ const motion = wgsl`
   const kWidth = 0.0062;             // Core radius of a strand in world space.
   const kFlow = f32(${kFlowSpeed});  // Base angular flow along the attractor.
   const kPull = f32(${kAttract});    // Convergence speed onto the live manifold.
+  const kSpec = f32(${kSpecGlow});   // Spectral strand illumination & bloom strength.
   const kTau = 6.2831853;
 
   // Evaluate a 3-lane morphing 3D Lissajous attractor with harmonic overtones.
-  fn lissajous(s: f32, lane: f32, seed: f32, tube: f32, t: f32) -> vec3f {
+  fn lissajous(s: f32, lane: f32, seed: f32, tube: f32, t: f32, energy: f32) -> vec3f {
     let lane_phase = lane * 1.0471976; // 60-degree phase braid between lanes.
     let lane_scale = select(select(1.00, 0.87, lane == 1.0), 1.11, lane == 2.0);
     let freq_shift = select(1.0, 1.0 + 0.015 * sin(0.21 * t), lane == 2.0);
@@ -195,9 +201,10 @@ const motion = wgsl`
       1.06 * sin(az) + m * sin((u.wz - 1.0) * s + u.px)
     );
 
-    // Subtle helical tube spread gives each filament luminous volume.
+    // Subtle helical tube spread blooms softly where the local spectrum band is active.
     let ang = kTau * tube + 2.0 * s + 0.6 * t;
-    let spread = (0.022 + 0.065 * pow(seed, 3.0)) * select(1.0, 1.45, lane == 2.0);
+    let bloom_w = 1.0 + 0.75 * kSpec * energy;
+    let spread = (0.022 + 0.065 * pow(seed, 3.0)) * select(1.0, 1.45, lane == 2.0) * bloom_w;
     let offset = spread * vec3f(cos(ang), sin(ang) * cos(0.7 * ang), sin(ang) * sin(0.7 * ang));
 
     return (base * lane_scale + offset) * u.scale;
@@ -214,7 +221,7 @@ const motion = wgsl`
     let lane = f32(p.id % 3u);
     let s0 = kTau * r.x;
     q.data = vec2f(s0, r.y);
-    q.pos = lissajous(s0, lane, p.seed, r.y, u.clock);
+    q.pos = lissajous(s0, lane, p.seed, r.y, u.clock, 0.0);
     q.radius = kWidth * (0.65 + 0.55 * p.seed);
     q.rgb = vec3f(0.2, 0.4, 0.8);
     return q;
@@ -230,7 +237,18 @@ const motion = wgsl`
     let s = p.data.x + speed * dt;
     q.data = vec2f(s, p.data.y);
 
-    let goal_pos = lissajous(s, lane, seed, p.data.y, u.clock);
+    // Map each lane to a distinct musical frequency range (bass / mid / treble).
+    let sym_s = abs(2.0 * fract(s / kTau) - 1.0);
+    let spec_x = select(
+      select(0.02 + 0.42 * sym_s, 0.22 + 0.50 * sym_s, lane == 1.0),
+      0.48 + 0.50 * sym_s,
+      lane == 2.0
+    );
+    let spec = textureSampleLevel(spectrum, linear_clamp, vec2f(spec_x, 0.5), 2.5).rg * u.music_gate;
+    let energy = clamp(spec.r, 0.0, 2.0);
+    let slow_e = clamp(spec.g, 0.0, 2.0);
+
+    let goal_pos = lissajous(s, lane, seed, p.data.y, u.clock, energy);
     let pull = 1.0 - exp(-kPull * dt);
     q.pos = mix(p.pos, goal_pos, pull);
 
@@ -241,20 +259,22 @@ const motion = wgsl`
     let violet = mix(vec3f(0.28, 0.08, 0.92), vec3f(0.88, 0.32, 0.98), cphase);
     let lane_tint = select(select(cyan, amber, lane == 1.0), violet, lane == 2.0);
     let irid = palette(u.hue + 0.08 * sin(s) + 0.18 * length(q.pos));
-    let tint = mix(lane_tint, irid, 0.34);
+    let base_tint = mix(lane_tint, irid, 0.34);
+    let tint = mix(base_tint, base_tint * 1.35 + vec3f(0.18, 0.20, 0.24), clamp(energy * 0.55 * kSpec, 0.0, 0.65));
 
     // Select grains flare like bright sparks along the braids on treble hits.
     let star = pow(fract(83.7 * seed), 24.0);
     let twinkle = pow(0.5 + 0.5 * sin(5.2 * u.clock + 117.0 * seed), 4.0);
-    let glint = star * (0.55 + twinkle * (1.9 + 4.5 * u.flash));
+    let glint = star * (0.55 + twinkle * (1.9 + 4.5 * u.flash + 2.2 * energy));
 
-    // Slightly brighten regions of active morphing where grains pull into place.
+    // Slightly brighten regions of active morphing and pulse strongly with spectrum energy.
     let tension = clamp(length(goal_pos - p.pos) * 3.5, 0.0, 1.0);
-    let light = tint * (0.24 + 0.82 * seed + 0.38 * tension + glint)
+    let spec_boost = 1.0 + kSpec * (1.20 * energy + 0.50 * slow_e);
+    let light = tint * (0.20 + 0.75 * seed + 0.35 * tension + glint) * spec_boost
               + vec3f(0.14, 0.16, 0.20) * glint * glint;
 
     q.rgb = light;
-    q.radius = kWidth * (0.62 + 0.54 * seed + 0.95 * star);
+    q.radius = kWidth * (0.58 + 0.52 * seed + 0.95 * star) * (1.0 + 0.65 * kSpec * energy);
     return q;
   }
 `;
@@ -285,15 +305,39 @@ const sky = wgsl`
 `;
 
 const print = wgsl`
-  const kGlow = 0.31;  // Multi-scale bloom around bright intersections.
+  const kGlow = 0.31;               // Multi-scale bloom around bright intersections.
+  const kHalo = f32(${kSpecHalo});  // Radial spectrum corona brightness.
   texture display;
 
-  // Compress HDR highlights gently over a subtle midnight-indigo vignette.
+  // Compress HDR highlights gently over a midnight-indigo vignette & radial spectrum corona.
   @fragment
   fn main(v: CantripVertex) -> @location(0) vec4f {
     let base = textureSample(display, linear_clamp, v.uv).rgb;
     let bloom = halo1(v.uv).rgb + 1.2 * halo3(v.uv).rgb;
-    let c = f32(${kExposure}) * (base + kGlow * bloom);
+    var c = f32(${kExposure}) * (base + kGlow * bloom);
+
+    // Gossamer, symmetric radial spectrum corona breathing behind the 3D knot.
+    let min_ext = min(f.extent.x, f.extent.y);
+    let r = length(v.xy);
+    let freq_t = abs(atan2(v.xy.x, -v.xy.y)) / 3.14159265;
+    let sp = textureSampleLevel(spectrum, linear_clamp, vec2f(freq_t, 0.5), 2.0).rg * u.music_gate;
+    let base_r = 0.56 * min_ext;
+    let ring_r = base_r + 0.24 * min_ext * clamp(sp.r, 0.0, 1.6);
+    let ridge = exp(-abs(r - ring_r) * 70.0) * (0.18 + 1.45 * sp.r);
+    let wash = smoothstep(base_r - 0.03, base_r + 0.01, r)
+             * (1.0 - smoothstep(ring_r - 0.01, ring_r + 0.05, r))
+             * (0.26 * sp.g);
+    let c_low = vec3f(0.05, 0.78, 1.00);
+    let c_mid = vec3f(1.00, 0.48, 0.24);
+    let c_hi  = vec3f(0.76, 0.32, 1.00);
+    let corona_col = mix(
+      mix(c_low, c_mid, smoothstep(0.0, 0.55, freq_t)),
+      c_hi,
+      smoothstep(0.45, 1.0, freq_t)
+    );
+    let corona = corona_col * (ridge + wash) * kHalo * u.music_gate;
+    c += corona;
+
     let r2 = dot(v.xy, v.xy);
     let backdrop = vec3f(0.0018, 0.0032, 0.011) * exp(-1.6 * r2)
                  + vec3f(0.0005, 0.0008, 0.003);

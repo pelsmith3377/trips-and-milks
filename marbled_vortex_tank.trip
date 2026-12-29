@@ -1,0 +1,435 @@
+/* cantrip
+// Marbled Vortex Tank — Native GPU Navier-Stokes fluid showcase featuring
+// orbiting physical stirring paddles with surface velocity, 3rd-order BFECC
+// HDR ink advection on every substep, vorticity confinement, glossy liquid
+// surface lighting, and 12K fluid-advected mica tracer streaks.
+
+{
+  "file_format_version": 1,
+  "license": "CC0",
+  "rating": 0,
+  "assets": []
+}
+*/
+
+const kFluidSize = 128;       // Fluid grid geometric mean (~16K cells). Try 96 on mobile.
+const kPressureIters = 20;    // Pressure projection passes per substep (12 to 28).
+const kVorticity = 2.6;       // Vorticity confinement restoring crisp curled eddies.
+const kVelocityDecay = 0.22;  // Fluid drag per simulated second.
+const kWallSlip = 0.35;       // 0 = no-slip drag on walls/paddles, 1 = free-slip.
+const kInkScale = 0.5;        // Ink texture resolution scale (0.5 = crisp & fast at 4K).
+const kInkDecay = 0.17;       // Ink fade rate per simulated second.
+const kPaddleRadius = 0.088;  // Radius of each orbiting stirring paddle in Cantrip XY.
+const kMicaCount = 12288;     // Suspended luminous mica particles riding the fluid.
+const kMusic = 1.0;           // Audio reactivity multiplier (0 disables audio response).
+const kExposure = 1.08;       // Final brightness before HDR highlight compression.
+
+let paddleTex;
+let paddlePass;
+let fluid;
+let ink;
+let transport;
+let brushPass;
+let mica;
+let glints;
+let surfacePass;
+let glow;
+let finishPass;
+
+let orbitAngle = 0.0;
+let jetAngle = 0.0;
+let bassWasHigh = false;
+
+function init() {
+  u.gate = 0.0;
+  u.bass_e = 0.0;
+  u.mid_e = 0.0;
+  u.treb_e = 0.0;
+  u.hue = 0.0;
+  u.paddle_r = kPaddleRadius;
+
+  // Orbiting paddle positions and exact analytical surface velocities (XY units/s).
+  u.p1_x = 0.25; u.p1_y = 0.0; u.v1_x = 0.0; u.v1_y = 0.0;
+  u.p2_x = -0.25; u.p2_y = 0.0; u.v2_x = 0.0; u.v2_y = 0.0;
+
+  // Moving ink-jet nozzle positions.
+  u.j1_x = -0.45; u.j1_y = 0.0;
+  u.j2_x = 0.45;  u.j2_y = 0.0;
+
+  // Pack paddle surface velocity in RG (XY/s) and solid occupancy mask in B.
+  paddleTex = api.texture({
+    name: 'paddles',
+    scale: 0.25,
+    format: 'rgba16float',
+  });
+  paddlePass = api.pass({
+    name: 'draw_paddles',
+    output: paddleTex,
+    shader: paddle_shader,
+  });
+
+  // Native GPU Navier-Stokes solver with moving obstacles & vorticity confinement.
+  fluid = api.fluid({
+    wgsl_function_prefix: 'flow',
+    size: kFluidSize,
+    max_substeps: 3,
+    advection: '20_maccormack',
+    backtrace: 'midpoint',
+    pressure_iterations: kPressureIters,
+    velocity_decay: kVelocityDecay,
+    vorticity_confinement: kVorticity,
+    noise_strength: 0.12,
+    noise_size: 0.19,
+    noise_rate: 0.40,
+    noise_seed: 73,
+    boundary: 'block',
+    slip: kWallSlip,
+    obstacles: paddleTex,
+    obstacle_channel: 'b',
+    obstacle_cutoff: 0.5,
+    obstacle_velocity: paddleTex,
+  });
+
+  // High-resolution linear HDR ink layer transported by 3rd-order BFECC every substep.
+  ink = api.ping_pong({
+    name: 'ink',
+    texture: {
+      scale: kInkScale,
+      format: 'rgba16float',
+      storage: true,
+    },
+  });
+  transport = api.advection({
+    image: ink,
+    velocity: fluid,
+    advection: '30_bfecc',
+    backtrace: 'midpoint',
+    decay: kInkDecay,
+  });
+
+  // Deposit fresh HDR pigment directly into the advected ink layer.
+  brushPass = api.pass({
+    name: 'ink_brush',
+    output: ink.read,
+    load: true,
+    blend: 'add',
+    shader: brush_shader,
+  });
+
+  // Suspended mica dust advected by the exact same fluid velocity field.
+  mica = api.particles({
+    count: kMicaCount,
+    space: 'screen',
+    mode: 'continuous',
+    lifetime: 4.5,
+    fade: 0.55,
+    stagger: true,
+    seed: 311,
+    velocity: fluid,
+    integration: 'midpoint',
+    shader: mica_shader,
+  });
+  glints = mica.streaks({
+    shutter: 0.028,
+    max_length: 0.055,
+    min_radius_px: 1.15,
+    falloff: 2.6,
+    gain: 0.52,
+    blend: 'add',
+  });
+
+  // Stage 2: Shade the liquid ink with surface normals, specular sheen & obsidian paddles.
+  surfacePass = api.pass({
+    name: 'liquid_surface',
+    shader: surface_shader,
+  });
+
+  // Stage 5 & 6: 3-level HDR bloom + soft highlight compression.
+  glow = api.blur({
+    wgsl_function_prefix: 'bloom',
+    source_image: 'display',
+    source_channels: 'rgb',
+    levels: 3,
+    precision: 'f16',
+  });
+  finishPass = api.pass({
+    name: 'hdr_finish',
+    shader: finish_shader,
+  });
+}
+
+function frame(f) {
+  const dt = Math.min(0.05, Math.max(0.0005, f.dt));
+  const targetGate = f.rms > 0.001 ? kMusic : 0.0;
+  const gateRate = targetGate > u.gate ? 14.0 : 4.0;
+  u.gate += (targetGate - u.gate) * (1.0 - Math.exp(-gateRate * dt));
+
+  const bassHit = Math.min(1.5, Math.max(0.0, f.bass - f.bass_att));
+  const midLvl = Math.min(1.5, Math.max(0.0, f.mid_att - 0.65));
+  const trebHit = Math.min(1.5, Math.max(0.0, f.treb - f.treb_att));
+
+  u.bass_e = Math.max(u.gate * bassHit, u.bass_e * Math.exp(-4.5 * dt));
+  u.mid_e += (u.gate * midLvl - u.mid_e) * (1.0 - Math.exp(-3.2 * dt));
+  u.treb_e = Math.max(u.gate * trebHit, u.treb_e * Math.exp(-7.0 * dt));
+  u.hue = 0.032 * f.time;
+
+  // Aspect-safe orbit radii for the two physical stirring paddles.
+  const ex = f.width / Math.max(f.width, f.height);
+  const ey = f.height / Math.max(f.width, f.height);
+  const rx = 0.34 * ex;
+  const sy = 0.34 * ey;
+  u.paddle_r = Math.min(kPaddleRadius, 0.18 * ey);
+
+  const omega = 0.68 + 0.55 * u.mid_e + 0.35 * u.bass_e;
+  orbitAngle += omega * dt;
+
+  // Offset paddles by 90 degrees so they alternate through the center and never collide.
+  const a1 = orbitAngle;
+  const a2 = orbitAngle + Math.PI * 0.5;
+  u.p1_x = rx * Math.cos(a1);
+  u.p1_y = sy * Math.sin(2.0 * a1);
+  u.v1_x = -rx * omega * Math.sin(a1);
+  u.v1_y = sy * 2.0 * omega * Math.cos(2.0 * a1);
+
+  u.p2_x = rx * Math.cos(a2);
+  u.p2_y = sy * Math.sin(2.0 * a2);
+  u.v2_x = -rx * omega * Math.sin(a2);
+  u.v2_y = sy * 2.0 * omega * Math.cos(2.0 * a2);
+
+  // Opposing ink nozzles slowly circle the perimeter.
+  jetAngle += (0.31 + 0.25 * u.mid_e) * dt;
+  u.j1_x = 0.62 * ex * Math.cos(jetAngle);
+  u.j1_y = 0.62 * ey * Math.sin(jetAngle);
+  u.j2_x = -u.j1_x;
+  u.j2_y = -u.j1_y;
+
+  api.warp_prep();
+  api.warp(surfacePass);
+  glints.draw('display');
+  api.display_prep();
+  api.display(finishPass);
+}
+
+function warp_prep(f) {
+  // 1) Draw moving obstacle mask + exact surface velocities BEFORE fluid solve.
+  paddlePass.run();
+
+  // 2) Push swirling fluid jets from the two orbiting ink nozzles.
+  const jetPush = 1.45 + 3.2 * u.bass_e;
+  const dir1x = -u.j1_x * 0.85 - u.j1_y * 0.52;
+  const dir1y = -u.j1_y * 0.85 + u.j1_x * 0.52;
+  const len1 = Math.max(0.001, Math.hypot(dir1x, dir1y));
+
+  fluid.jet({
+    xy: [u.j1_x, u.j1_y],
+    radius: 0.13,
+    acceleration: [(dir1x / len1) * jetPush, (dir1y / len1) * jetPush],
+    falloff: 'smooth',
+  });
+  fluid.jet({
+    xy: [u.j2_x, u.j2_y],
+    radius: 0.13,
+    acceleration: [-(dir1x / len1) * jetPush, -(dir1y / len1) * jetPush],
+    falloff: 'smooth',
+  });
+
+  // 3) Fire a crisp directional cross-impulse on bass attack edges.
+  const bassHigh = u.gate > 0.2 && f.bass > 1.32;
+  if (bassHigh && !bassWasHigh) {
+    const kick = 0.55 + 0.65 * u.bass_e;
+    const ka = f.time * 1.9;
+    fluid.impulse({
+      xy: [0.22 * Math.cos(ka), 0.22 * Math.sin(ka)],
+      radius: 0.22,
+      velocity: [-Math.sin(ka) * kick, Math.cos(ka) * kick],
+    });
+  }
+  bassWasHigh = bassHigh;
+
+  // 4) Advance Navier-Stokes solver and carry the BFECC ink layer every substep.
+  fluid.run({
+    vorticity_confinement: kVorticity + 1.4 * u.mid_e,
+    noise_strength: 0.10 + 0.34 * u.treb_e,
+    advect: [transport],
+  });
+
+  // 5) Inject fresh iridescent HDR pigment at the nozzles & wakes, then move mica.
+  brushPass.run();
+  mica.run();
+}
+
+function display_prep() {
+  glow.run();
+}
+
+const paddle_shader = wgsl`
+  // Write moving disc surface velocity in RG (XY/s) and solid occupancy in B.
+  @fragment
+  fn main(v: CantripVertex) -> @location(0) vec4f {
+    let d1 = length(v.xy - vec2f(u.p1_x, u.p1_y));
+    if (d1 < u.paddle_r) {
+      return vec4f(u.v1_x, u.v1_y, 1.0, 1.0);
+    }
+    let d2 = length(v.xy - vec2f(u.p2_x, u.p2_y));
+    if (d2 < u.paddle_r) {
+      return vec4f(u.v2_x, u.v2_y, 1.0, 1.0);
+    }
+    return vec4f(0.0, 0.0, 0.0, 1.0);
+  }
+`;
+
+const brush_shader = wgsl`
+  const kNozzleSize = 0.055;  // Radius of each liquid pigment emitter.
+  const kTau = 6.2831853;
+
+  fn pigment(t: f32) -> vec3f {
+    return 0.50 + 0.50 * cos(kTau * (t + vec3f(0.00, 0.33, 0.67)));
+  }
+
+  // Deposit vibrant HDR liquid ink at the nozzles and in the paddle wakes.
+  @fragment
+  fn main(v: CantripVertex) -> @location(0) vec4f {
+    if (flow_solid(v.uv)) {
+      return vec4f(0.0, 0.0, 0.0, 0.0);
+    }
+
+    // Nozzle 1: Deep turquoise -> electric cyan (boosted by bass & low-mids).
+    let d1 = length(v.xy - vec2f(u.j1_x, u.j1_y));
+    let w1 = exp(-(d1 * d1) / (kNozzleSize * kNozzleSize));
+    let sp_low = textureSampleLevel(spectrum, linear_clamp, vec2f(0.14, 0.5), 3.0).r * u.gate;
+    let col1 = mix(vec3f(0.02, 0.58, 1.00), vec3f(0.08, 1.00, 0.78), 0.5 + 0.5 * sin(f.time * 0.7));
+
+    // Nozzle 2: Molten coral -> amber gold (boosted by mids & bass).
+    let d2 = length(v.xy - vec2f(u.j2_x, u.j2_y));
+    let w2 = exp(-(d2 * d2) / (kNozzleSize * kNozzleSize));
+    let sp_mid = textureSampleLevel(spectrum, linear_clamp, vec2f(0.42, 0.5), 3.0).r * u.gate;
+    let col2 = mix(vec3f(1.00, 0.16, 0.36), vec3f(1.00, 0.72, 0.14), 0.5 + 0.5 * cos(f.time * 0.6));
+
+    // Subtle iridescent halo shed around the fast-moving paddle rims.
+    let rp1 = abs(length(v.xy - vec2f(u.p1_x, u.p1_y)) - (u.paddle_r + 0.014));
+    let rp2 = abs(length(v.xy - vec2f(u.p2_x, u.p2_y)) - (u.paddle_r + 0.014));
+    let wake = (exp(-rp1 * 95.0) + exp(-rp2 * 95.0)) * (0.28 + 0.65 * u.mid_e);
+    let sp_hi = textureSampleLevel(spectrum, linear_clamp, vec2f(0.75, 0.5), 3.0).r * u.gate;
+    let wake_col = pigment(u.hue + 0.55 + 0.2 * flow_curl(v.uv));
+
+    let rate = 3.4 * f.dt;
+    let ink1 = col1 * w1 * (0.75 + 1.15 * u.bass_e + 0.90 * sp_low);
+    let ink2 = col2 * w2 * (0.75 + 1.05 * u.mid_e + 0.90 * sp_mid);
+    let ink_w = wake_col * wake * (0.55 + 1.10 * sp_hi);
+
+    return vec4f((ink1 + ink2 + ink_w) * rate, 1.0);
+  }
+`;
+
+const mica_shader = wgsl`
+  const kMicaRadius = 0.0017;  // Base radius of suspended tracer specks.
+
+  fn recycle(p: Particle) -> bool {
+    let uv = 0.5 + vec2f(0.5, -0.5) * p.pos.xy / f.extent;
+    return flow_solid(uv) || any(abs(p.pos.xy) > 0.99 * f.extent);
+  }
+
+  fn spawn(p: Particle) -> Particle {
+    var q = p;
+    let r = p.random;
+    q.pos = vec3f((2.0 * r.xy - 1.0) * 0.94 * f.extent, 0.0);
+    q.radius = kMicaRadius * (0.6 + 0.7 * p.seed);
+    q.rgb = vec3f(0.0);
+    return q;
+  }
+
+  fn update(p: Particle, dt: f32) -> Particle {
+    var q = p;
+    let uv = 0.5 + vec2f(0.5, -0.5) * q.pos.xy / f.extent;
+    let spd = flow_speed(uv);
+    let curl = flow_curl(uv);
+
+    // Brighten fastest currents and counter-rotating vortex cores.
+    let cool = vec3f(0.28, 0.88, 1.00);
+    let warm = vec3f(1.00, 0.78, 0.34);
+    let tint = mix(cool, warm, smoothstep(-3.0, 3.0, curl));
+
+    let twinkle = pow(fract(71.3 * p.seed), 16.0) * (1.0 + 3.5 * u.treb_e);
+    let vis = smoothstep(0.05, 0.65, spd);
+    q.rgb = tint * (0.18 + 1.35 * vis + twinkle);
+    q.radius = kMicaRadius * (0.65 + 0.6 * p.seed + 0.45 * vis);
+    return q;
+  }
+`;
+
+const surface_shader = wgsl`
+  const kGloss = 38.0;     // Specular sharpness on the wet liquid ridges.
+  const kRelief = 0.85;    // Normal bump height from ink density & fluid curl.
+  texture ink_read;
+
+  fn ink_height(uv: vec2f) -> f32 {
+    let c = textureSample(ink_read, linear_clamp, uv).rgb;
+    return dot(c, vec3f(0.299, 0.587, 0.114));
+  }
+
+  @fragment
+  fn main(v: CantripVertex) -> @location(0) vec4f {
+    let dye = textureSample(ink_read, linear_clamp, v.uv).rgb;
+    let spd = flow_speed(v.uv);
+    let curl = flow_curl(v.uv);
+
+    // Estimate glossy liquid surface normal from ink density gradients.
+    let step_uv = f.pixel * 2.5;
+    let hx = ink_height(v.uv + vec2f(step_uv.x, 0.0)) - ink_height(v.uv - vec2f(step_uv.x, 0.0));
+    let hy = ink_height(v.uv + vec2f(0.0, step_uv.y)) - ink_height(v.uv - vec2f(0.0, step_uv.y));
+    let normal = normalize(vec3f(-kRelief * hx, kRelief * hy, 0.18));
+
+    let lt = 0.35 * f.time;
+    let key_dir = normalize(vec3f(0.55 * cos(lt), 0.55 * sin(lt), 0.85));
+    let half_v = normalize(key_dir + vec3f(0.0, 0.0, 1.0));
+    let spec = pow(max(0.0, dot(normal, half_v)), kGloss);
+    let sheen = vec3f(0.85, 0.94, 1.00) * spec * (0.45 + 0.85 * min(1.5, spd));
+
+    // Subtle dark abyssal fluid ground lit faintly by local shear & vorticity.
+    let shear = 1.0 - exp(-0.22 * abs(curl));
+    let abyss = vec3f(0.003, 0.008, 0.022) + vec3f(0.015, 0.045, 0.095) * shear;
+
+    var col = abyss + dye * (0.95 + 0.18 * min(1.5, spd)) + sheen;
+
+    // Render the two orbiting physical stirring paddles as glossy obsidian orbs.
+    let dp1 = v.xy - vec2f(u.p1_x, u.p1_y);
+    let dp2 = v.xy - vec2f(u.p2_x, u.p2_y);
+    let r1 = length(dp1);
+    let r2 = length(dp2);
+
+    let active_dp = select(dp2, dp1, r1 < r2);
+    let min_r = min(r1, r2);
+    let aa = max(fwidth(min_r), 0.0015);
+    let inside = 1.0 - smoothstep(u.paddle_r - aa, u.paddle_r + aa, min_r);
+
+    // Luminous rim outside each paddle energized by local fluid speed.
+    let rim = exp(-max(0.0, min_r - u.paddle_r) * 85.0) * (1.0 - inside);
+    let rim_col = select(vec3f(1.00, 0.55, 0.22), vec3f(0.18, 0.88, 1.00), r1 < r2);
+    col += rim_col * rim * (0.45 + 0.95 * min(1.5, spd));
+
+    if (inside > 0.001) {
+      let pn = active_dp / max(u.paddle_r, 0.0001);
+      let pz = sqrt(max(0.0, 1.0 - dot(pn, pn)));
+      let orb_n = vec3f(pn.x, pn.y, pz);
+      let fresnel = pow(1.0 - pz, 3.0);
+      let orb_spec = pow(max(0.0, dot(orb_n, half_v)), 48.0);
+      let orb_col = vec3f(0.012, 0.018, 0.032) + rim_col * (0.65 * fresnel) + vec3f(1.1) * orb_spec;
+      col = mix(col, orb_col, inside);
+    }
+
+    return vec4f(col, 1.0);
+  }
+`;
+
+const finish_shader = wgsl`
+  const kBloom = 0.28;  // Multi-scale HDR bloom around bright vortices & mica.
+  texture display;
+
+  @fragment
+  fn main(v: CantripVertex) -> @location(0) vec4f {
+    let base = textureSample(display, linear_clamp, v.uv).rgb;
+    let halo = bloom1(v.uv) + 1.15 * bloom3(v.uv);
+    let hdr = f32(${kExposure}) * (base + kBloom * halo);
+    return vec4f(hdr / (vec3f(1.0) + 0.36 * hdr), 1.0);
+  }
+`;
